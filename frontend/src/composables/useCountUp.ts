@@ -10,7 +10,8 @@ function easeOut(k: number): number {
 /**
  * 数字滚动：把「地点 12 个」这类读数从上一次的值走到新值。
  *
- * 首帧从 0 起，所以挂载本身就有一次滚动；之后每次数值变化只走增量，不会回到 0 重播。
+ * 首帧默认从 0 起，所以挂载本身就有一次滚动；之后每次数值变化只走增量，不会回到 0 重播。
+ * `settleOnMount` 让首帧直接落在当前值——进度读数不该先闪一个 0。
  * 挂起时按时间差推进（不是按帧数），所以切回前台的第一帧就直接落到终值。
  *
  * 但后台标签页根本不跑 rAF，那一趟滚动会永远停在起点上——屏上是一个彻头彻尾的错数字，
@@ -20,7 +21,19 @@ function easeOut(k: number): number {
  * WAAPI 与 CSS 的那条全局兜底管不到这里，设置面板里那一档「减少动效」也只能由 JS 看见，
  * 所以两道判断都收在 composables/useReduceMotion 那一个出口上。
  */
-export function useCountUp(source: () => number, durationMs = 760) {
+export interface CountUpOptions {
+  /**
+   * 挂载时直接落在当前值，而不是从 0 滚上来。
+   * 进度/清单读数先闪一个 0 会被读成「进度被重置」。
+   */
+  settleOnMount?: boolean
+}
+
+export function useCountUp(
+  source: () => number,
+  durationMs = 760,
+  options: CountUpOptions = {},
+) {
   const reduceMotion = useReduceMotion()
   const shown = ref(0)
   let raf = 0
@@ -47,7 +60,8 @@ export function useCountUp(source: () => number, durationMs = 760) {
   watch(
     source,
     (to) => {
-      run(started ? Math.round(shown.value) : 0, to)
+      const from = started ? Math.round(shown.value) : options.settleOnMount ? to : 0
+      run(from, to)
       started = true
     },
     { immediate: true, flush: 'post' },

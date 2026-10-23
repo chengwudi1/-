@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
 import { Check, GripVertical, ListChecks, Package, Trash2 } from '@/components/icons'
+import { useCountUp } from '@/composables/useCountUp'
 import { useDragSort } from '@/composables/useDragSort'
+import { useReduceMotion } from '@/composables/useReduceMotion'
 import { useDialogStore } from '@/stores/dialog'
 import { useTripStore } from '@/stores/trip'
 import type { ChecklistItem } from '@/types/domain'
@@ -37,6 +39,63 @@ const total = computed(() => store.checklist.length)
 const done = computed(() => store.checklistDoneCount)
 const pct = computed(() => (total.value ? Math.round((done.value / total.value) * 100) : 0))
 const allDone = computed(() => total.value > 0 && done.value === total.value)
+
+const reduceMotion = useReduceMotion()
+/** 读数从当前值开始，不先闪一个 0：这是进度，不是入场数字。 */
+const doneShown = useCountUp(() => done.value, 520, { settleOnMount: true })
+
+/**
+ * 全部备齐只庆祝一次，且不在「数据刚加载完就恰好全齐」时庆祝：
+ * 那种全齐不是这次点击造成的。先等清单真正有内容，再接管后续的全齐跃迁。
+ */
+const BURST = Array.from({ length: 10 }, (_, i) => {
+  const angle = (i / 10) * Math.PI * 2 - Math.PI / 2
+  const radius = 17 + (i % 3) * 5
+  return {
+    dx: `${Math.round(Math.cos(angle) * radius)}px`,
+    dy: `${Math.round(Math.sin(angle) * radius)}px`,
+    delay: `${(i % 4) * 16}ms`,
+    color: ['var(--accent)', 'var(--ok)', 'var(--warn)'][i % 3],
+    size: `${3 + (i % 3)}px`,
+  }
+})
+
+const bursting = ref(false)
+const burstKey = ref(0)
+let burstTimer: ReturnType<typeof setTimeout> | undefined
+let armed = total.value > 0
+let celebrated = false
+
+watch(
+  [total, allDone],
+  (next, prev) => {
+    const [t, a] = next
+    if (t === 0) {
+      armed = false
+      celebrated = false
+      return
+    }
+    if (!armed) {
+      armed = true
+      return
+    }
+    if (!a || prev[1] || celebrated) return
+    celebrated = true
+    if (reduceMotion.value) return
+    burstKey.value += 1
+    bursting.value = true
+    if (burstTimer) clearTimeout(burstTimer)
+    burstTimer = setTimeout(() => {
+      bursting.value = false
+      burstTimer = undefined
+    }, 700)
+  },
+  { flush: 'post' },
+)
+
+onBeforeUnmount(() => {
+  if (burstTimer) clearTimeout(burstTimer)
+})
 
 /**
  * 全员同一人整理时，那个名字在表头说一次就够了。
@@ -95,30 +154,54 @@ function remove(item: ChecklistItem) {
 </script>
 
 <template>
-  <section class="check card">
-    <div class="check__head">
+  <section class="check card" :class="{ 'check--all': allDone }">
+    <div class="check__head" :style="{ '--p': pct }">
       <strong class="check__title"><ListChecks class="ic" :size="14" /> 出行清单</strong>
-      <svg
-        v-if="total"
-        class="check__ring"
-        viewBox="0 0 24 24"
-        role="img"
-        :aria-label="`已备好 ${done} / ${total}`"
-      >
-        <circle class="check__ring-bg" pathLength="100" cx="12" cy="12" r="9" />
-        <circle
-          class="check__ring-fg"
-          :class="{ 'check__ring-fg--full': allDone }"
-          pathLength="100"
-          cx="12"
-          cy="12"
-          r="9"
-          :style="{ strokeDashoffset: 100 - pct }"
-        />
-      </svg>
-      <span v-if="total" class="tiny muted">{{ done }}/{{ total }} 已备好</span>
+      <template v-if="total">
+        <span class="check__dial">
+          <svg
+            class="check__ring"
+            viewBox="0 0 24 24"
+            role="img"
+            :aria-label="`已备好 ${done} / ${total}`"
+          >
+            <circle class="check__ring-bg" pathLength="100" cx="12" cy="12" r="9" />
+            <circle
+              class="check__ring-fg"
+              :class="{ 'check__ring-fg--full': allDone }"
+              pathLength="100"
+              cx="12"
+              cy="12"
+              r="9"
+              :style="{ strokeDashoffset: 100 - pct }"
+            />
+            <path class="check__tick" pathLength="1" d="M6.6 12.4 10.2 15.9 17.5 8.6" />
+          </svg>
+          <span
+            v-if="bursting && !reduceMotion"
+            :key="burstKey"
+            class="check__burst"
+            aria-hidden="true"
+          >
+            <i
+              v-for="(part, i) in BURST"
+              :key="i"
+              :style="{
+                '--dx': part.dx,
+                '--dy': part.dy,
+                '--delay': part.delay,
+                '--c': part.color,
+                '--s': part.size,
+              }"
+            />
+          </span>
+        </span>
+        <span class="tiny check__count">
+          <strong class="check__done">{{ doneShown }}</strong>/{{ total }} 已备好
+        </span>
+      </template>
       <span v-else class="tiny muted">出发前逐项确认，避免临行遗漏</span>
-      <span v-if="sharedAuthor" class="tiny muted">· 由 {{ sharedAuthor }} 整理</span>
+      <span v-if="sharedAuthor" class="tiny muted check__author">· 由 {{ sharedAuthor }} 整理</span>
       <button
         v-if="total"
         class="btn btn--sm btn--ghost check__fill"
@@ -201,9 +284,29 @@ function remove(item: ChecklistItem) {
 }
 
 .check__head {
+  position: relative;
   display: flex;
   gap: 8px;
   align-items: baseline;
+  isolation: isolate;
+}
+
+/* 进度只染标题行。海报头/封面属于 M36–M39 的封面两态，不接清单进度。 */
+.check__head::before {
+  position: absolute;
+  inset: -4px -6px;
+  z-index: -1;
+  content: "";
+  pointer-events: none;
+  background-image: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--ok) 13%, transparent),
+    color-mix(in srgb, var(--ok) 13%, transparent)
+  );
+  background-repeat: no-repeat;
+  background-size: calc(var(--p, 0) * 1%) 100%;
+  border-radius: var(--radius-sm);
+  transition: background-size var(--dur) var(--ease);
 }
 
 .check__title {
@@ -211,19 +314,28 @@ function remove(item: ChecklistItem) {
   gap: 6px;
   align-items: center;
   color: var(--accent-strong);
+  white-space: nowrap;
 }
 
 .check__fill {
   margin-left: auto;
 }
 
-/* 环读数在标题行里，所以它得跟字一起站住：baseline 对齐会让替换元素拿底边当基线，
-   看着就是往下掉半格。 */
-.check__ring {
+/* 环读数在标题行里：dial 自己站住，baseline 对齐不会把它拖下去。 */
+.check__dial {
+  position: relative;
+  display: grid;
   flex: 0 0 auto;
   align-self: center;
-  width: 18px;
-  height: 18px;
+  width: 24px;
+  height: 24px;
+  place-items: center;
+}
+
+.check__ring {
+  display: block;
+  width: 100%;
+  height: 100%;
 }
 
 .check__ring circle {
@@ -250,6 +362,79 @@ function remove(item: ChecklistItem) {
 /* 环是读数不是控件，所以备齐了可以换 --ok：这一档不邀请点击。 */
 .check__ring-fg--full {
   stroke: var(--ok);
+}
+
+/* 收满之后才画勾：dashoffset 从 1 走到 0；减少动效时直接落到 0（不是藏起来）。 */
+.check__tick {
+  fill: none;
+  stroke: var(--ok);
+  stroke-width: 2.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-dasharray: 1;
+  stroke-dashoffset: 1;
+  opacity: 0;
+  transition:
+    stroke-dashoffset 280ms var(--ease-out) 70ms,
+    opacity 120ms var(--ease) 70ms;
+}
+
+.check--all .check__tick {
+  stroke-dashoffset: 0;
+  opacity: 1;
+}
+
+.check__count {
+  flex: 0 0 auto;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.check__done {
+  color: var(--accent-strong);
+  font-size: calc(13px * var(--fs-scale));
+  font-weight: 700;
+}
+
+.check--all .check__count,
+.check--all .check__done {
+  color: var(--ok);
+}
+
+/* 只有全部备齐时迸一次；粒子是装饰，不参与读数。 */
+.check__burst {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.check__burst i {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: var(--s);
+  height: var(--s);
+  background: var(--c);
+  border-radius: 50%;
+  opacity: 0;
+  animation: chk-burst 560ms var(--ease-out) var(--delay);
+}
+
+@keyframes chk-burst {
+  0% {
+    opacity: 0;
+    translate: -50% -50%;
+    scale: 0.35;
+  }
+  18% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+    translate: calc(-50% + var(--dx)) calc(-50% + var(--dy));
+    scale: 0.9;
+  }
 }
 
 .check__list {
@@ -314,6 +499,21 @@ function remove(item: ChecklistItem) {
   border-color: var(--accent);
 }
 
+/* 方框颜色是瞬切；这一层让勾本身有个跟手的入场，不靠颜色突然出现。 */
+.chk__box .ic {
+  color: var(--accent-ink);
+  opacity: 0;
+  scale: 0.6;
+  transition:
+    opacity var(--dur-fast) var(--ease),
+    scale var(--dur-fast) var(--ease-pop);
+}
+
+.chk--done .chk__box .ic {
+  opacity: 1;
+  scale: 1;
+}
+
 .chk__text {
   flex: 1;
   min-width: 0;
@@ -375,6 +575,23 @@ function remove(item: ChecklistItem) {
 
 /* ---------- 手机：清单是「勾一下」的屏，落点按手指来 ---------- */
 @media (max-width: 860px) {
+  /* 24px 环 + 粗体读数把标题行撑满了：让署名独占第二行，标题与「补常用」保持单行。
+     否则「出行清单」会被拆成两行、按钮文字也跟着断。 */
+  .check__head {
+    flex-wrap: wrap;
+    align-items: center;
+    row-gap: 2px;
+  }
+
+  .check__author {
+    flex-basis: 100%;
+    order: 9;
+  }
+
+  .check__fill {
+    white-space: nowrap;
+  }
+
   .chk {
     min-height: 38px;
     padding: 6px 6px 6px 2px;
